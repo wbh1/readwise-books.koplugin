@@ -263,3 +263,96 @@ describe("Sync on sleep", function()
         eq(r2.sessions_sent, 2, "live session and other book go later")
     end)
 end)
+
+describe("Sync reading position", function()
+    local function docs()
+        return {
+            { id = "ph1", title = "Good Inside", author = "Becky Kennedy",
+              source_url = "bookwise://contentless-book/77", reading_progress = 0 },
+            { id = "other", title = "Some Article", author = "Someone", reading_progress = 0.9 },
+            { id = "up1", title = "Good Inside: A Guide to Becoming the Parent You Want to Be",
+              author = "Becky Kennedy", source_url = "private://read/up1", reading_progress = 0.011 },
+        }
+    end
+    local function posEnv(pct)
+        local env = setup{ library = LIB() }
+        env.fake.reader_docs = docs()
+        env.fake.reader_page_size = 2 -- exercise pagination
+        env.state.books.m1 = { book_id = 77 }
+        env.candidates = { { key = "m1", title = "Good Inside", authors = "Becky Kennedy", percent = pct } }
+        return env
+    end
+    local ON = { settings = { sync_progress = true } }
+
+    it("moves the uploaded EPUB's position up to KOReader's, skipping the placeholder", function()
+        local env = posEnv(0.24)
+        local r = env.run(ON)
+        eq(r.aborted, nil, "aborted"); eq(r.progress_pushed, 1)
+        eq(env.fake.reader_docs[3].reading_progress, 0.24)
+        eq(env.fake.reader_docs[1].reading_progress, 0, "placeholder untouched")
+        eq(env.state.books.m1.reader_doc_id, "up1"); eq(env.state.books.m1.progress_pushed, 0.24)
+        -- unchanged position: no Reader calls at all
+        local calls = #env.fake.calls
+        eq(env.run(ON).progress_pushed, 0); eq(#env.fake.calls, calls)
+        -- small moves are ignored, real ones use the cached document
+        env.candidates[1].percent = 0.243
+        eq(env.run(ON).progress_pushed, 0)
+        env.candidates[1].percent = 0.31
+        eq(env.run(ON).progress_pushed, 1); eq(env.fake.reader_docs[3].reading_progress, 0.31)
+        eq(env.fake:readerCount("GET", "/list/?category=epub"), 2, "listed once (two pages)")
+    end)
+
+    it("never pulls Readwise back when another device is further on", function()
+        local env = posEnv(0.24)
+        env.fake.reader_docs[3].reading_progress = 0.5
+        eq(env.run(ON).progress_pushed, 0)
+        eq(env.fake.reader_docs[3].reading_progress, 0.5); eq(env.fake:readerCount("PATCH", "/update/"), 0)
+        env.candidates[1].percent = 0.6
+        eq(env.run(ON).progress_pushed, 1); eq(env.fake.reader_docs[3].reading_progress, 0.6)
+    end)
+
+    it("uses the last synced session's end when no position is known", function()
+        local env = posEnv(nil)
+        env.candidates = {}
+        read(env.rows[1], NOW - DAY, 20, 80) -- ends on page 99 of 200
+        local r = env.run(ON)
+        eq(r.sessions_sent, 1); eq(r.progress_pushed, 1)
+        eq(env.fake.reader_docs[3].reading_progress, 0.495)
+    end)
+
+    it("checks a catalog book (no uploaded file) at most once a day", function()
+        local env = posEnv(0.24)
+        table.remove(env.fake.reader_docs, 3)
+        eq(env.run(ON).progress_pushed, 0)
+        truthy(env.state.books.m1.reader_checked_at, "remembered")
+        env.candidates[1].percent = 0.3
+        env.run(ON)
+        eq(env.fake:readerCount("GET", "/list/?category=epub"), 1, "not listed again the same day")
+        env.run{ settings = { sync_progress = true }, now = NOW + 2 * DAY }
+        eq(env.fake:readerCount("GET", "/list/?category=epub"), 2, "looked again a day later")
+        eq(env.fake:readerCount("PATCH", "/update/"), 0)
+    end)
+
+    it("finds the document again if the cached one is gone", function()
+        local env = posEnv(0.24)
+        env.state.books.m1.reader_doc_id = "deleted"
+        eq(env.run(ON).progress_pushed, 1); eq(env.state.books.m1.reader_doc_id, "up1")
+    end)
+
+    it("changes nothing in a preview or when turned off", function()
+        local env = posEnv(0.24)
+        local r = env.run{ settings = { sync_progress = true }, dry_run = true }
+        eq(r.progress_pushed, 1); eq(env.fake.reader_docs[3].reading_progress, 0.011)
+        eq(env.state.books.m1.reader_doc_id, nil); eq(env.state.books.m1.progress_pushed, nil)
+        env.run()
+        eq(env.fake:readerCount("GET", "/list/"), 2, "only the preview read Reader")
+        eq(env.fake:readerCount("PATCH", "/update/"), 0)
+    end)
+
+    it("leaves unlinked books alone", function()
+        local env = posEnv(0.24)
+        env.state.books.m1 = nil
+        env.candidates[1].status = nil
+        eq(env.run(ON).progress_pushed, 0); eq(env.fake:readerCount("GET", "/list/"), 0)
+    end)
+end)

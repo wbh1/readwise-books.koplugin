@@ -138,7 +138,9 @@ check(#StatsDB.listBooks(now) == 0, "nothing after now")
 local Api = require("readwisebooks_api")
 local Fake = require("fake_readwise")
 function dump(v) if type(v) ~= "table" then return tostring(v) end local t = {} for k, x in pairs(v) do t[#t+1] = tostring(k).."="..dump(x) end return "{"..table.concat(t, ", ").."}" end
-local fake = Fake.new{ books = { { id = 77, title = "Good Inside", author = "Becky Kennedy", status = "want_to_read" } } }
+local fake = Fake.new{ books = { { id = 77, title = "Good Inside", author = "Becky Kennedy", status = "want_to_read" } },
+    reader_docs = { { id = "up1", title = "Good Inside", author = "Becky Kennedy",
+                      source_url = "private://read/up1", reading_progress = 0.01 } } }
 -- pretend the floor was set yesterday so today's reading counts
 local LuaSettings = package.loaded["luasettings"]
 local st = LuaSettings:open(tmp .. "/readwisebooks_state.lua")
@@ -168,6 +170,11 @@ check(r and r.sessions_sent == 2 and #fake.sessions == 2, "first sync sends both
 check(fake.sessions[1].device.vendor == "Kobo" and fake.sessions[1].device.model == "KOReader spaColour", "device info")
 check(#fake.books == 2 and fake.books[2].title == "Unknown Novel", "missing book was added")
 check(shown[#shown].text:find("Sent 2 session"), "report shown: " .. tostring(shown[#shown].text))
+check(#r.errors == 0, "no errors: " .. dump(r.errors))
+-- no open book: position comes from the last session (page 29 of 300)
+check(r.progress_pushed == 1 and math.abs(fake.reader_docs[1].reading_progress - 29 / 300) < 0.001,
+    "reading position pushed from the last session")
+check(shown[#shown].text:find("Reading position updated for 1 book"), "position in report")
 
 -- state survived to disk; second sync is a no-op
 local saved = dofile(tmp .. "/readwisebooks_state.lua")
@@ -195,6 +202,23 @@ r = p:doSync{}
 check(r and r.sessions_sent == 1 and #fake.sessions == 3, "backfill sends the older session once")
 r = p:doSync{}
 check(r and r.sessions_sent == 0, "and only once")
+
+-- the open book's live position (status bar) is used on sleep
+p.ui = setmetatable({
+    document = { getPageCount = function() return 300 end },
+    doc_props = { title = "Good Inside", authors = "Becky Kennedy" },
+    doc_settings = { readSetting = function(_, k)
+        if k == "partial_md5_checksum" then return "aaa111" end
+        if k == "percent_finished" then return 0.2 end
+    end },
+    view = { footer = { percent_finished = 0.24 } },
+    getCurrentPage = function() return 72 end,
+}, { __index = ui })
+r = p:doSync{ only_current = true, hold_open = true }
+check(r and r.progress_pushed == 1 and fake.reader_docs[1].reading_progress == 0.24, "live position pushed on sleep")
+p.ui.view = nil
+check(p:livePercent() == 72 / 300, "falls back to page / page count")
+p.ui = ui
 
 -- offline: auto sync is deferred, not attempted
 online = false

@@ -48,6 +48,7 @@ local DEFAULTS = {
     min_session_seconds = 60,
     create_missing = true,
     sync_status = true,
+    sync_progress = true,
     publish_to_feed = false,
 }
 
@@ -188,6 +189,10 @@ local function reportText(r)
         table.insert(lines, T(r.dry_run and _("%1 shelf change(s) would be sent.")
             or _("%1 shelf change(s) sent."), r.statuses_pushed))
     end
+    if r.progress_pushed > 0 then
+        table.insert(lines, T(r.dry_run and _("Reading position would be updated for %1 book(s).")
+            or _("Reading position updated for %1 book(s)."), r.progress_pushed))
+    end
     if r.sessions_held > 0 then
         table.insert(lines, T(_("%1 short session(s) still in progress; they'll go next time."), r.sessions_held))
     end
@@ -250,10 +255,11 @@ end
 -- Book metadata from the open book and from recent history sidecars
 -------------------------------------------------------------------------------
 
-local function metaFrom(props, summary)
+local function metaFrom(props, summary, percent)
     props = props or {}
     summary = summary or {}
     return {
+        percent = tonumber(percent),
         title = props.title ~= "" and props.title or nil,
         authors = props.authors ~= "" and props.authors or nil,
         isbns = Match.extractIsbns(props.identifiers),
@@ -266,9 +272,22 @@ function ReadwiseBooks:currentDocMeta()
     if not (self.ui and self.ui.document and self.ui.doc_settings) then return nil end
     local md5 = self.ui.doc_settings:readSetting("partial_md5_checksum")
     if not md5 then return nil end
-    local m = metaFrom(self.ui.doc_props, self.ui.doc_settings:readSetting("summary"))
+    local m = metaFrom(self.ui.doc_props, self.ui.doc_settings:readSetting("summary"),
+        self:livePercent() or self.ui.doc_settings:readSetting("percent_finished"))
     m.key = md5
     return m
+end
+
+--- Position in the open book (0..1), as the status bar shows it.
+function ReadwiseBooks:livePercent()
+    local ok, pct = pcall(function()
+        local footer = self.ui.view and self.ui.view.footer
+        if footer and footer.percent_finished then return footer.percent_finished end
+        local page = self.ui:getCurrentPage()
+        local total = self.ui.document:getPageCount()
+        if page and total and total > 0 then return page / total end
+    end)
+    return ok and tonumber(pct) or nil
 end
 
 --- Builds { [md5] = meta } from recent history, plus the open book.
@@ -291,7 +310,8 @@ function ReadwiseBooks:collectMeta(current)
             if ok and ds then
                 local md5 = ds:readSetting("partial_md5_checksum")
                 if md5 then
-                    local m = metaFrom(ds:readSetting("doc_props"), ds:readSetting("summary"))
+                    local m = metaFrom(ds:readSetting("doc_props"), ds:readSetting("summary"),
+                        ds:readSetting("percent_finished"))
                     m.key = md5
                     add(m)
                 end
@@ -376,6 +396,7 @@ function ReadwiseBooks:doSync(opts)
             min_session_seconds = self.settings.min_session_seconds or 60,
             create_missing = self.settings.create_missing,
             sync_status = self.settings.sync_status,
+            sync_progress = self.settings.sync_progress,
             publish_to_feed = self.settings.publish_to_feed,
             device = deviceInfo(),
         },
@@ -696,6 +717,8 @@ function ReadwiseBooks:addToMainMenu(menu_items)
                 _("Sync when you close a book or the device sleeps, if Wi-Fi is on; anything left over goes the next time Wi-Fi connects. Never turns Wi-Fi on by itself.")),
             toggle(self, "sync_status", _("Sync book status"),
                 _("Mirror KOReader's book status to your Readwise shelf: reading → Currently reading, finished → Finished, on hold → Paused.")),
+            toggle(self, "sync_progress", _("Sync reading position"),
+                _("Move the book's progress in Readwise up to where you are in KOReader. Works for EPUBs you uploaded to Readwise Books, not for catalog books. Only moves forward, so it won't undo reading you did in the Readwise app. The Readwise apps will then open the book at this point.")),
             toggle(self, "create_missing", _("Add missing books to my library"),
                 _("If a book can't be matched by ISBN or title and author, add it to Readwise Books. Off: such books are listed after sync and you can link them by hand.")),
             toggle(self, "publish_to_feed", _("Post sessions to my feed"),

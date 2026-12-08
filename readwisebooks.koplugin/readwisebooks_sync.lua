@@ -8,10 +8,10 @@ No KOReader dependencies; everything device-specific comes in through `ctx`:
     ctx.save()     persists ctx.state (called after every successful write)
     ctx.stats      { listBooks(after_ts) -> { {id, md5, title, authors} },
                      rows(id_book, after_ts) -> page_stat_data rows }
-    ctx.meta(key)  -> { title, authors, isbns, status, status_modified } or nil
-    ctx.statusCandidates() -> { {key, title, authors, isbns, status, status_modified} }
+    ctx.meta(key)  -> { title, authors, isbns, status, status_modified, percent } or nil
+    ctx.statusCandidates() -> { {key, title, authors, isbns, status, status_modified, percent} }
     ctx.settings   { gap_seconds, min_session_seconds, create_missing,
-                     sync_status, publish_to_feed, device, timezone }
+                     sync_status, sync_progress, publish_to_feed, device, timezone }
     ctx.now        epoch seconds
     ctx.dry_run    true: read only, report what would be sent
     ctx.hold_open  true: keep sessions that may still be growing for next time
@@ -23,6 +23,15 @@ Per-book state (ctx.state.books[key]):
     linked_by      "isbn" | "title_author" | "title" | "created" | "manual"
     last_status    last KOReader status pushed or acknowledged
     first_read_ts, last_read_ts
+    last_percent   percent_at_end of the last session sent (0..1)
+    reader_doc_id  Reader document whose reading_progress is the book's progress
+    reader_checked_at  when a Reader lookup last found no document
+    progress_pushed    last reading position written to Reader (0..1)
+
+Reading position: for an EPUB uploaded to Readwise Books, the book's progress
+is the matching Reader document's reading_progress, which the Reader API can
+set (the Books API can't). Catalog books have no such document; their progress
+can't be set from outside the Readwise apps.
 --]]
 
 local Match = require("readwisebooks_match")
@@ -46,6 +55,9 @@ local function abort(err) error(setmetatable({ err = err }, Abort), 0) end
 local function isFatal(err)
     return err.kind ~= "client"
 end
+
+Sync.PROGRESS_STEP = 0.005          -- ignore moves under half a percent
+Sync.READER_RECHECK = 24 * 3600     -- look for a missing Reader document daily
 
 local function errText(api, e)
     if api:isNull(e) then return "unknown error" end
@@ -72,6 +84,7 @@ local function newReport(dry)
         books_linked = 0,
         books_created = 0,
         statuses_pushed = 0,
+        progress_pushed = 0,
         reading_seconds = 0,
         unmatched = {},
         errors = {},
@@ -209,6 +222,10 @@ function Sync.run(ctx)
                 table.insert(report.errors, title .. ": " .. errText(api, res.error))
             end
             if s then
+                if field == "watermark" and s.last_total and s.last_total > 0
+                    and s.end_ts >= (st.last_read_ts or 0) then
+                    st.last_percent = Sessions.percent(s.last_page, s.last_total, true)
+                end
                 st[field] = s.last_row_ts
                 st.last_read_ts = math.max(st.last_read_ts or 0, s.end_ts)
                 st.first_read_ts = math.min(st.first_read_ts or s.start_ts, s.start_ts)
@@ -362,6 +379,98 @@ function Sync.run(ctx)
         save()
     end
 
+    -- Reading position -> Reader document's reading_progress, forward only.
+    local reader_docs -- listed once per run, on first need
+    local function findReaderDoc(key, st, meta)
+        if st.reader_doc_id then
+            local ok, doc = api:getReaderDoc(st.reader_doc_id)
+            if not ok then return nil, doc end
+            if doc then return doc end
+            if not dry then st.reader_doc_id = nil end -- deleted; look again
+        elseif st.reader_checked_at and now - st.reader_checked_at < Sync.READER_RECHECK then
+            return nil
+        end
+        if not reader_docs then
+            local ok, docs = api:listReaderEpubs()
+            if not ok then return nil, docs end
+            reader_docs = docs
+        end
+        local found = #reader_docs > 0 and Match.find(reader_docs, meta)
+        if not found and #reader_docs > 0 then
+            -- Try the title and author the book has in Readwise.
+            ensureLibrary()
+            local lib = library_by_id[st.book_id]
+            if lib then
+                found = Match.find(reader_docs, { title = lib.title, authors = lib.author })
+            end
+        end
+        if not dry then
+            st.reader_doc_id = found and found.id or nil
+            st.reader_checked_at = (not found) and now or nil
+            save()
+        end
+        return found or nil
+    end
+
+    local function syncProgress()
+        local candidates, seen = {}, {}
+        for _, c in ipairs(ctx.statusCandidates and ctx.statusCandidates() or {}) do
+            if c.key and not seen[c.key] then
+                seen[c.key] = true
+                table.insert(candidates, c)
+            end
+        end
+        for key in pairs(touched) do
+            if not seen[key] then
+                seen[key] = true
+                table.insert(candidates, (ctx.meta and ctx.meta(key)) or { key = key })
+            end
+        end
+        for _, c in ipairs(candidates) do
+            local key = c.key
+            local st = state.books[key]
+            local pct = tonumber(c.percent)
+            if not pct and st then pct = st.last_percent end
+            if st and st.book_id and pct and (not ctx.only_key or ctx.only_key == key) then
+                pct = math.max(0, math.min(1, pct))
+                if not st.progress_pushed
+                    or math.abs(pct - st.progress_pushed) >= Sync.PROGRESS_STEP then
+                    local doc, err = findReaderDoc(key, st, c)
+                    if err then
+                        if isFatal(err) then abort(err) end
+                        table.insert(report.errors, "position: " .. errText(api, err))
+                        return
+                    end
+                    if doc then
+                        local current = doc.reading_progress or 0
+                        if pct > current + Sync.PROGRESS_STEP then
+                            if dry then
+                                report.progress_pushed = report.progress_pushed + 1
+                            else
+                                local ok, data = api:setReaderProgress(doc.id, pct)
+                                if ok then
+                                    report.progress_pushed = report.progress_pushed + 1
+                                    st.progress_pushed = pct
+                                    save()
+                                elseif isFatal(data) then
+                                    abort(data)
+                                else
+                                    table.insert(report.errors, (c.title or key)
+                                        .. ": position: " .. errText(api, data))
+                                end
+                            end
+                        elseif not dry then
+                            -- Readwise is already at or past this point (read on
+                            -- another device); don't pull it back.
+                            st.progress_pushed = pct
+                            save()
+                        end
+                    end
+                end
+            end
+        end
+    end
+
     local ok, err = pcall(function()
         -- Backfill (an "import past sessions" window below floor_ts) goes first,
         -- with its own watermarks, oldest data first.
@@ -385,6 +494,7 @@ function Sync.run(ctx)
             syncBook(b, range)
         end
         if settings.sync_status then syncStatuses() end
+        if settings.sync_progress then syncProgress() end
     end)
     if not ok then
         if getmetatable(err) == Abort then

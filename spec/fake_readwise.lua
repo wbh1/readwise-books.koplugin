@@ -6,6 +6,8 @@ Fake.null = setmetatable({}, { __tostring = function() return "null" end })
 function Fake.new(o)
     local self = setmetatable(o or {}, Fake)
     self.books = self.books or {}
+    self.reader_docs = self.reader_docs or {} -- { id, title, author, source_url, reading_progress, category }
+    self.reader_page_size = self.reader_page_size or 100
     self.sessions = {}
     self.calls = {}
     self.page_size = self.page_size or 1000
@@ -17,6 +19,10 @@ end
 
 local function parse(url)
     local path, q = url:match("^https://readwise%.io/books/api/v1([^?]*)%??(.*)$")
+    if not path then
+        path, q = url:match("^https://readwise%.io/api/v3([^?]*)%??(.*)$")
+        if path then path = "reader:" .. path end
+    end
     local query = {}
     for k, v in (q or ""):gmatch("([^&=]+)=([^&]*)") do query[k] = v:gsub("%%(%x%x)", function(h) return string.char(tonumber(h, 16)) end) end
     return path, query
@@ -45,7 +51,35 @@ function Fake:transport()
             return 401, { code = "unauthenticated", message = "bad token" }, {}
         end
         local path, query = parse(req.url)
-        if req.method == "GET" and path == "/books" then
+        if req.method == "GET" and path == "reader:/list/" then
+            local match = {}
+            for _, d in ipairs(self.reader_docs) do
+                if (not query.id or d.id == query.id)
+                    and (not query.category or (d.category or "epub") == query.category) then
+                    table.insert(match, d)
+                end
+            end
+            local start = tonumber(query.pageCursor or "1") or 1
+            local results = {}
+            for i = start, math.min(#match, start + self.reader_page_size - 1) do
+                local d = match[i]
+                table.insert(results, { id = d.id, title = d.title, author = nullable(d.author),
+                    source_url = nullable(d.source_url), category = d.category or "epub",
+                    reading_progress = d.reading_progress or 0 })
+            end
+            local nxt = Fake.null
+            if start + self.reader_page_size <= #match then nxt = tostring(start + self.reader_page_size) end
+            return 200, { count = #match, results = results, nextPageCursor = nxt }, {}
+        elseif req.method == "PATCH" and path and path:match("^reader:/update/") then
+            local id = path:match("^reader:/update/([^/]+)/$")
+            for _, d in ipairs(self.reader_docs) do
+                if d.id == id then
+                    for k, v in pairs(req.body) do d[k] = v end
+                    return 200, { id = d.id, url = "https://read.readwise.io/read/" .. d.id }, {}
+                end
+            end
+            return 404, { detail = "Not found." }, {}
+        elseif req.method == "GET" and path == "/books" then
             local start = tonumber(query.cursor or "1") or 1
             local results = {}
             for i = start, math.min(#self.books, start + self.page_size - 1) do
@@ -109,6 +143,14 @@ function Fake:transport()
         end
         return 404, { code = "not_found", message = "path" }, {}
     end
+end
+
+function Fake:readerCount(method, path)
+    local n = 0
+    for _, c in ipairs(self.calls) do
+        if c.method == method and c.url:find("/api/v3" .. path, 1, true) then n = n + 1 end
+    end
+    return n
 end
 
 function Fake:count(method, path)

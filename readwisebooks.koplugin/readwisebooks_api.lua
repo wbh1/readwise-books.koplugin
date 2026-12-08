@@ -10,6 +10,10 @@ local Api = {}
 Api.__index = Api
 
 Api.BASE_URL = "https://readwise.io/books/api/v1"
+-- Reader API v3 (https://readwise.io/reader_api): an EPUB uploaded to Readwise
+-- Books is also a Reader document, and the book's progress mirrors that
+-- document's reading_progress. Same token.
+Api.READER_URL = "https://readwise.io/api/v3"
 Api.BATCH_CREATE = 10 -- POST /books and POST /sessions take 1..10 items
 Api.BATCH_UPDATE = 100
 
@@ -21,6 +25,7 @@ function Api.new(o)
     self.token = o.token
     self.transport = o.transport
     self.base_url = o.base_url or Api.BASE_URL
+    self.reader_url = o.reader_url or Api.READER_URL
     self.null = o.null
     return self
 end
@@ -54,7 +59,7 @@ end
 -- On failure the error is a table { kind, message, retry_after }, where kind is
 -- "network", "unauthorized", "forbidden", "rate_limited", "client" or "server".
 function Api:request(method, path_or_url, query, body)
-    local url = path_or_url:match("^https?://") and path_or_url
+    local url = path_or_url:match("^https?://") and (path_or_url .. buildQuery(query))
         or (self.base_url .. path_or_url .. buildQuery(query))
     local headers = {
         ["Authorization"] = "Token " .. (self.token or ""),
@@ -148,6 +153,54 @@ end
 
 function Api:createSessions(items)
     return self:request("POST", "/sessions", nil, { items = items })
+end
+
+local function slimReaderDoc(api, d)
+    local function val(v) if api:isNull(v) then return nil end return v end
+    return {
+        id = d.id,
+        title = val(d.title),
+        author = val(d.author),
+        source_url = val(d.source_url),
+        reading_progress = tonumber(val(d.reading_progress)),
+    }
+end
+
+--- Lists Reader EPUB documents that carry a real book file (uploads), not the
+-- content-less placeholders Readwise Books makes for catalog books.
+-- @return ok, docs_or_err
+function Api:listReaderEpubs(max_pages)
+    max_pages = max_pages or 10
+    local docs, cursor, pages = {}, nil, 0
+    repeat
+        local q = { category = "epub" }
+        if cursor then q.pageCursor = cursor end
+        local ok, data = self:request("GET", self.reader_url .. "/list/", q)
+        if not ok then return false, data end
+        pages = pages + 1
+        for _, d in ipairs(data.results or {}) do
+            local doc = slimReaderDoc(self, d)
+            if not (doc.source_url and doc.source_url:match("^bookwise://contentless")) then
+                table.insert(docs, doc)
+            end
+        end
+        cursor = data.nextPageCursor
+        if self:isNull(cursor) or cursor == "" then cursor = nil end
+    until not cursor or pages >= max_pages
+    return true, docs
+end
+
+--- One Reader document by id, or nil if it is gone.
+function Api:getReaderDoc(id)
+    local ok, data = self:request("GET", self.reader_url .. "/list/", { id = id })
+    if not ok then return false, data end
+    local d = data.results and data.results[1]
+    return true, d and slimReaderDoc(self, d) or nil
+end
+
+function Api:setReaderProgress(id, fraction)
+    return self:request("PATCH", self.reader_url .. "/update/" .. id .. "/", nil,
+        { reading_progress = fraction })
 end
 
 return Api

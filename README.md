@@ -14,6 +14,9 @@ keeps each book's shelf in step.
   (you can turn that off and link books by hand).
 - **Shelf**: KOReader's status follows to Readwise: reading → Currently
   reading, finished → Finished (with a finish date), on hold → Paused.
+- **Reading position**: for an EPUB you uploaded to Readwise Books, the book's
+  progress in Readwise is moved up to where you are in KOReader. It only moves
+  forward, so reading you did further on in the Readwise app isn't undone.
 - **No duplicates**: the plugin remembers, per book, the last page turn it has
   handled, so syncing again (or after a failure halfway) never resends a
   session. Readwise's API doesn't dedupe sessions itself, so this matters.
@@ -52,13 +55,27 @@ You can also type the token under Readwise Books › Access token.
 - There's also a gesture action, "Readwise Books: sync now".
 
 Settings: idle gap that ends a session (default 10 min), shortest session to
-send (default 60 s), sync book status, add missing books, post sessions to my
-feed (off by default; on makes synced sessions public on your feed).
+send (default 60 s), sync book status, sync reading position, add missing
+books, post sessions to my feed (off by default; on makes synced sessions
+public on your feed).
 
 ## Known limits
 
-- Book progress (%) isn't synced. The Books API can't set it; for uploaded
-  EPUBs the Reader API could (see the `reading-position` branch).
+- **Reading position only works for uploaded EPUBs.** Readwise Books takes an
+  uploaded book's progress from its Reader document, which Readwise's Reader
+  API can set. The Books API has no way to set progress, and catalog books
+  (bought or added from Readwise's catalog, with no file) have no such
+  document, so their progress only changes when you read in a Readwise app.
+  The plugin looks for a missing document again once a day, in case you upload
+  the file later.
+- **Setting the position moves where Readwise opens the book.** The Readwise
+  apps will open an uploaded book at the KOReader position, which is usually
+  what you want if KOReader is where you read it.
+- Position is matched by percentage, so it lands close to, not exactly on,
+  your KOReader page if the two editions differ. Moves under 0.5% aren't sent.
+- **Not tested on a device for the reading position yet.** Sessions and
+  shelves have run on a Kobo; reading position is covered by tests against a
+  stand-in for the Reader API. Try **Preview next sync** first.
 - The Readwise Books API is labelled experimental by Readwise and can change
   without notice.
 - Positions are sent as percentages ("ebook" sessions), not page numbers,
@@ -88,10 +105,12 @@ feed (off by default; on makes synced sessions public on your feed).
 | `readwisebooks_sessions.lua` | Page turns → sessions → API payloads (pure Lua) |
 | `readwisebooks_match.lua` | ISBN extraction, title/author normalisation, library matching (pure Lua) |
 | `readwisebooks_sync.lua` | Sync engine: watermarks, batching (10 per request), retries, shelves |
-| `readwisebooks_api.lua` | Readwise Books API v1 client with injectable transport |
+| `readwisebooks_api.lua` | Readwise Books API v1 and Reader API v3 client with injectable transport |
 
-Endpoints used: `GET /books`, `POST /books`, `PATCH /books`, `POST /sessions`.
-Nothing is deleted.
+Endpoints used: Books `GET /books`, `POST /books`, `PATCH /books`,
+`POST /sessions`; Reader `GET /api/v3/list/` (EPUB documents, at most once per
+sync) and `PATCH /api/v3/update/<id>/` (`reading_progress` only). Nothing is
+deleted.
 
 ## Tests
 

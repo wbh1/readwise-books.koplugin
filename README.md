@@ -20,9 +20,11 @@ keeps each book's shelf in step.
 
 ## Install (Kobo)
 
-1. Connect the Kobo over USB.
-2. Unzip `readwisebooks.koplugin.zip` and copy the `readwisebooks.koplugin`
-   folder into `.adds/koreader/plugins/` on the Kobo.
+1. Download `readwisebooks.koplugin.zip` from the
+   [latest release](https://github.com/wbh1/readwise-books.koplugin/releases/latest).
+2. Connect the Kobo over USB, unzip the file and copy the
+   `readwisebooks.koplugin` folder into `.adds/koreader/plugins/` on the Kobo.
+   On other devices, use KOReader's own `plugins` folder.
 3. Get your token from <https://readwise.io/access_token>. To avoid typing it
    on the e-ink keyboard, save it as a plain text file named `token.txt` inside
    `.adds/koreader/plugins/readwisebooks.koplugin/`. The plugin moves it into
